@@ -190,6 +190,54 @@ class Simulator:
         
         return targets
 
+    def calculate_weighted_positions(
+        self,
+        stock_weights: Dict[str, float],
+        current_prices: Dict[str, float]
+    ) -> Dict[str, int]:
+        """
+        根据目标权重计算目标持仓。
+
+        Args:
+            stock_weights: 目标权重 {stock_code: weight}，函数内部会重新归一化。
+            current_prices: 当前价格 {stock_code: price}
+
+        Returns:
+            {stock_code: target_shares}
+        """
+        clean_weights = {}
+        for stock, weight in stock_weights.items():
+            normalized_s = self._normalize_stock_code(stock)
+            try:
+                weight = float(weight)
+            except (TypeError, ValueError):
+                continue
+            price = current_prices.get(normalized_s, np.nan)
+            if pd.isna(price) or price <= 0 or not np.isfinite(weight) or weight <= 0:
+                continue
+            clean_weights[normalized_s] = clean_weights.get(normalized_s, 0.0) + weight
+
+        weight_sum = sum(clean_weights.values())
+        if weight_sum <= 0:
+            return {}
+
+        total_equity = self.get_total_equity(current_prices)
+        targets = {}
+        for normalized_s, weight in clean_weights.items():
+            price = current_prices.get(normalized_s, np.nan)
+            if pd.isna(price) or price <= 0:
+                logger.warning(f"股票 {normalized_s} 价格无效，跳过")
+                continue
+
+            target_value = total_equity * (weight / weight_sum)
+            max_affordable_shares_raw = target_value / (price * (1 + self.commission_rate))
+            target_shares = self.apply_exchange_limits(int(max_affordable_shares_raw), normalized_s)
+
+            if target_shares > 0:
+                targets[normalized_s] = target_shares
+
+        return targets
+
     def _record_trade(
         self,
         trade_date: str,

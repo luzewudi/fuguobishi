@@ -253,6 +253,76 @@ def get_next_trading_date(trading_dates: List, cur_date):
     return None
 
 
+def resolve_selection_count(select_n, n_total: int, min_stocks_per_day: int = 1) -> int:
+    """将 select_n 解析成实际选股数量。"""
+    if n_total <= 0:
+        return 0
+    try:
+        select_n = float(select_n)
+    except (TypeError, ValueError):
+        return n_total
+
+    if np.isclose(select_n, 1.0):
+        return n_total
+    if select_n > 1:
+        return int(min(select_n, n_total))
+    if select_n > 0:
+        min_stocks = max(1, int(min_stocks_per_day))
+        return int(min(n_total, max(min_stocks, np.floor(select_n * n_total))))
+    return 0
+
+
+def score_to_weights(
+    scores: pd.Series,
+    method: str = "softmax",
+    temperature: float = 1.0,
+    factor_direction: bool = False
+) -> Dict[str, float]:
+    """将选中股票的预测分数转换为 long-only 目标权重。"""
+    if scores is None or len(scores) == 0:
+        return {}
+
+    clean = pd.Series(scores, dtype="float64").replace([np.inf, -np.inf], np.nan).dropna()
+    if clean.empty:
+        return {}
+
+    values = clean.to_numpy(dtype=float)
+    if factor_direction:
+        values = -values
+
+    method = (method or "softmax").lower()
+    if method == "softmax":
+        try:
+            temperature = float(temperature)
+        except (TypeError, ValueError):
+            temperature = 1.0
+        temperature = max(temperature, 1e-8)
+        x = values / temperature
+        x = x - np.nanmax(x)
+        raw = np.exp(np.clip(x, -50, 50))
+    elif method in ("rank", "rank_linear"):
+        raw = pd.Series(values, index=clean.index).rank(method="first").to_numpy(dtype=float)
+    elif method in ("zscore", "clip_zscore"):
+        std = np.nanstd(values)
+        raw = values - np.nanmean(values)
+        raw = raw / std if std > 0 else raw
+        raw = np.maximum(raw, 0.0)
+    elif method in ("equal", "equal_weight"):
+        raw = np.ones_like(values, dtype=float)
+    else:
+        logger.warning(f"未知权重方法 {method}，回退为 softmax")
+        x = values - np.nanmax(values)
+        raw = np.exp(np.clip(x, -50, 50))
+
+    total = float(np.nansum(raw))
+    if not np.isfinite(total) or total <= 0:
+        raw = np.ones_like(values, dtype=float)
+        total = float(raw.sum())
+
+    weights = raw / total
+    return {str(stock): float(weight) for stock, weight in zip(clean.index, weights)}
+
+
 def compute_metrics(nav_series: pd.Series, simulator=None, initial_capital=None) -> Dict:
     """计算回测统计指标
     
@@ -395,7 +465,12 @@ def compute_drawdown_series(nav_series: pd.Series) -> pd.Series:
 def simulate():
     back_cfg = default_config.backtest
     logger.info("开始回测模拟...")
-    logger.info(f"回测配置: select_n={back_cfg.select_n}, bins={getattr(back_cfg,'bins',None)}, rebalance_freq_days={back_cfg.rebalance_freq_days}")
+    logger.info(
+        f"回测配置: select_n={back_cfg.select_n}, bins={getattr(back_cfg,'bins',None)}, "
+        f"rebalance_freq_days={back_cfg.rebalance_freq_days}, "
+        f"use_score_weight={getattr(back_cfg, 'use_score_weight', False)}, "
+        f"weight_method={getattr(back_cfg, 'weight_method', 'equal')}"
+    )
 
     # 第一次运行时可能不存在输出目录，提前创建，避免后续 to_csv / savefig 报错
     BACKTEST_DIR.mkdir(parents=True, exist_ok=True)
@@ -481,11 +556,11 @@ def simulate():
             s_sorted = s_valid.sort_values(ascending=ascending)
             
             n_total = len(s_sorted)
-            sel_n = back_cfg.select_n
-            if sel_n >= 1:
-                n_select = int(min(sel_n, n_total))
-            else:
-                n_select = int(max(back_cfg.min_stocks_per_day, np.floor(sel_n * n_total)))
+            n_select = resolve_selection_count(
+                getattr(back_cfg, "select_n", 1.0),
+                n_total,
+                getattr(back_cfg, "min_stocks_per_day", 1),
+            )
             if n_select <= 0:
                 continue
 
@@ -499,6 +574,16 @@ def simulate():
 
             # 第四步：计算每只股票的目标资金和目标股数
             selected = list(s_sorted.index[:n_select])
+            selected_scores = s_sorted.loc[selected]
+            if getattr(back_cfg, "use_score_weight", False):
+                selected_weights = score_to_weights(
+                    selected_scores,
+                    method=getattr(back_cfg, "weight_method", "softmax"),
+                    temperature=getattr(back_cfg, "weight_temperature", 1.0),
+                    factor_direction=factor_direction,
+                )
+            else:
+                selected_weights = {str(s): 1.0 / len(selected) for s in selected} if selected else {}
             for s in selected:
                 if s not in trade_day_prices:
                     continue
@@ -514,6 +599,7 @@ def simulate():
                     "股票代码": normalized_code,
                     "来源评分日": sd,
                     "预测得分": s_sorted[s],
+                    "目标权重": selected_weights.get(str(s), np.nan),
                     "价格": price
                 })
 
@@ -603,20 +689,29 @@ def simulate():
             if is_rebalance_day:
                 logger.info(f"[调仓] {cur_date_str}: 待买入选股 {len(daily_selection)} 只, 当前持仓 {len(sim.positions)} 只, 当前现金 {sim.cash:.2f}")
 
-                # 构建目标持仓（使用等额分配）
-                stock_list = [PriceData.normalize_ticker(row["股票代码"]) for _, row in daily_selection.iterrows()]
-                target_positions = sim.calculate_equal_positions(stock_list, cur_prices)
-                
-                # 计算目标买入价值
-                total_shares_value = sum(shares * cur_prices.get(s, 0) for s, shares in target_positions.items())
-                
-                logger.info(f"[调仓] {cur_date_str}: 总资产 {sim.get_total_equity(cur_prices):.2f}, 目标持仓 {len(target_positions)} 只, 目标买入价值 {total_shares_value:.2f}")
-
                 # 构建得分字典（用于买入排序）
                 scores_dict = {}
                 for _, row in daily_selection.iterrows():
                     normalized_code = PriceData.normalize_ticker(row["股票代码"])
                     scores_dict[normalized_code] = row["预测得分"]
+
+                stock_list = [PriceData.normalize_ticker(row["股票代码"]) for _, row in daily_selection.iterrows()]
+                if getattr(back_cfg, "use_score_weight", False):
+                    target_weights = {}
+                    for _, row in daily_selection.iterrows():
+                        normalized_code = PriceData.normalize_ticker(row["股票代码"])
+                        target_weights[normalized_code] = row.get("目标权重", np.nan)
+                    target_positions = sim.calculate_weighted_positions(target_weights, cur_prices)
+                    if not target_positions:
+                        logger.warning(f"[调仓] {cur_date_str}: 权重持仓为空，回退为等权持仓")
+                        target_positions = sim.calculate_equal_positions(stock_list, cur_prices)
+                else:
+                    target_positions = sim.calculate_equal_positions(stock_list, cur_prices)
+                
+                # 计算目标买入价值
+                total_shares_value = sum(shares * cur_prices.get(s, 0) for s, shares in target_positions.items())
+                
+                logger.info(f"[调仓] {cur_date_str}: 总资产 {sim.get_total_equity(cur_prices):.2f}, 目标持仓 {len(target_positions)} 只, 目标买入价值 {total_shares_value:.2f}")
 
                 # 执行调仓
                 prev_trade_count = len(sim.trade_records)

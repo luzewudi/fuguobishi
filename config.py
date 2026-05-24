@@ -10,7 +10,7 @@ from typing import Optional
 class DataConfig:
     """数据相关配置"""
     # 数据路径
-    processed_data_path: str = 'D:\pytorch项目\DFQ-FactorVAE_Pro-plus\data\csi_data_pro.pkl'  # 预处理后的数据路径
+    processed_data_path: str = r'data/csi_data_pro.pkl'  # 预处理后的数据路径
 
     # 数据生成相关配置
     qlib_data_path: str = 'D:/pytorch项目/DFQ-FactorVAE_Pro-plus/qlib_data/cn_data'  # Qlib数据路径 (Windows路径)
@@ -110,7 +110,8 @@ class EvaluationConfig:
 @dataclass
 class BacktestConfig:
     """回测/模拟相关配置"""
-    select_n: float = 50  # >1 表示固定 N；0<val<1 表示百分比
+    select_n: float = 1.0  # 1.0 表示全选；>1 表示固定 TopN；0<val<1 表示百分比
+    min_stocks_per_day: int = 1
     factor_direction: bool = False  # True=因子值小的排前面选（做空因子），False=因子值大的排前面选（做多因子）
     start_date: str = None
     end_date: str = None
@@ -120,6 +121,9 @@ class BacktestConfig:
     rebalance_freq_days: int = 1
     trade_price: str = "close"  # 'open'|'close'|'vwap'，注意：使用得分第二天价格
     trade_on_score_next_day: bool = True
+    use_score_weight: bool = True
+    weight_method: str = "softmax"
+    weight_temperature: float = 1.0
     benchmark: str = None
     slippage: float = 0.0000
 
