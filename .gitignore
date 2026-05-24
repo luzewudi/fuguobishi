@@ -1,0 +1,25 @@
+__pycache__/
+*.py[cod]
+
+# Do not upload local drafts or generated artifacts.
+草稿/
+logs/
+output/
+checkpoints/
+scores/
+predictions/
+
+# Large local data/model files.
+data/
+数据预处理/data/
+数据预处理/data已标准化/
+数据预处理/data_不含外部因子研报时间/
+数据预处理/data_不含外部因子论文时间/
+*.pt
+*.pth
+*.pkl
+*.pickle
+*.npy
+*.npz
+*.csv
+*.html
